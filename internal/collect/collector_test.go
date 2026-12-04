@@ -6,48 +6,57 @@ import (
 	"testing"
 )
 
-func TestFirstUsableDevfreqPath(t *testing.T) {
+func TestPickDevfreqBase(t *testing.T) {
 	root := t.TempDir()
 	panthor := filepath.Join(root, "fb000000.gpu-panthor")
 	mali := filepath.Join(root, "fb000000.gpu-mali")
 	generic := filepath.Join(root, "fb000000.gpu")
-	for _, path := range []string{panthor, mali, generic} {
-		if err := os.Mkdir(path, 0o755); err != nil {
+	mk := func(p string) {
+		t.Helper()
+		if err := os.MkdirAll(p, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(p, "cur_freq"), []byte("1000000000\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
 	}
-	writeDevfreqFiles := func(path string) {
-		t.Helper()
-		for name, content := range map[string]string{"load": "9@200000000Hz\n", "cur_freq": "200000000\n"} {
-			if err := os.WriteFile(filepath.Join(path, name), []byte(content), 0o644); err != nil {
-				t.Fatal(err)
-			}
-		}
-	}
-	writeDevfreqFiles(panthor)
-	writeDevfreqFiles(mali)
-	writeDevfreqFiles(generic)
+	mk(panthor)
+	mk(mali)
+	mk(generic)
 
-	if got := firstUsableDevfreqPath(panthor, mali, generic); got != panthor {
+	if got := pickDevfreqBase(panthor, mali, generic); got != panthor {
 		t.Fatalf("want preferred path %q, got %q", panthor, got)
 	}
-	if err := os.Remove(filepath.Join(panthor, "cur_freq")); err != nil {
+	if err := os.RemoveAll(panthor); err != nil {
 		t.Fatal(err)
 	}
-	if got := firstUsableDevfreqPath(panthor, mali, generic); got != mali {
+	if got := pickDevfreqBase(panthor, mali, generic); got != mali {
 		t.Fatalf("want fallback path %q, got %q", mali, got)
 	}
 	if err := os.RemoveAll(mali); err != nil {
 		t.Fatal(err)
 	}
-	if got := firstUsableDevfreqPath(panthor, mali, generic); got != generic {
+	// cur_freq alone (no load file) is sufficient: mainline panthor exposes
+	// cur_freq but not the BSP-only load file.
+	if got := pickDevfreqBase(panthor, mali, generic); got != generic {
 		t.Fatalf("want generic GPU path %q, got %q", generic, got)
 	}
-	if err := os.Remove(filepath.Join(generic, "load")); err != nil {
+	if err := os.Remove(filepath.Join(generic, "cur_freq")); err != nil {
 		t.Fatal(err)
 	}
-	if got := firstUsableDevfreqPath(panthor, mali, generic); got != "" {
+	if got := pickDevfreqBase(panthor, mali, generic); got != "" {
 		t.Fatalf("want no usable path, got %q", got)
+	}
+}
+
+func TestParseDevfreqMonitorLine(t *testing.T) {
+	busy := "   kworker/u32:7-752562  [007] ..... 50552.240720: devfreq_monitor: dev_name=fb000000.gpu  freq=1000000000  polling_ms=50  load=100"
+	if l, f, ts := parseDevfreqMonitorLine(busy); l != 100 || f != 1000000000 || ts != 50552.240720 {
+		t.Fatalf("want load 100 freq 1000000000 ts 50552.240720, got %d %d %v", l, f, ts)
+	}
+	idle := "   kworker/u32:0-751828  [003] ..... 51144.705343: devfreq_monitor: dev_name=fb000000.gpu  freq=300000000  polling_ms=50  load=0 "
+	if l, f, ts := parseDevfreqMonitorLine(idle); l != 0 || f != 300000000 || ts != 51144.705343 {
+		t.Fatalf("want load 0 freq 300000000 ts 51144.705343, got %d %d %v", l, f, ts)
 	}
 }
 

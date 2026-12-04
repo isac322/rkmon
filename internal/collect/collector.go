@@ -78,6 +78,9 @@ type Collector struct {
 	cachedFanHwmon      string
 	mppIntervalChecked  bool
 
+	// GPU load via devfreq_monitor tracepoint (mainline panthor has no load file).
+	gpuTrace *devfreqTrace
+
 	// cooling_device static data scanned once: type, max_state, path-to-cur_state.
 	cachedCooling        []coolingStatic
 	cachedCoolingScanned bool
@@ -116,6 +119,7 @@ func New() *Collector {
 		prevNet:             make(map[string]NetCounters),
 		cachedDevfreqLimits: make(map[string]freqLimits),
 		cachedThermalTypes:  make(map[string]string),
+		gpuTrace:            newDevfreqTrace(),
 	}
 }
 
@@ -252,11 +256,7 @@ func (c *Collector) readMem(snap *Snapshot) {
 // --- Devfreq nodes ----------------------------------------------------------
 
 func (c *Collector) readDevfreqs(snap *Snapshot) {
-	gpuDevfreq := firstUsableDevfreqPath(gpuDevfreqPanthor, gpuDevfreqVendorMali, gpuDevfreqGeneric)
-	if gpuDevfreq == "" {
-		gpuDevfreq = gpuDevfreqVendorMali
-	}
-	snap.GPU = c.readDevfreq(gpuDevfreq, "Mali-G610", "gpu-thermal")
+	snap.GPU = c.readGPU(c.gpuDevfreqBase())
 	snap.NPU = c.readDevfreq(NPUDevfreq, "NPU", "npu-thermal")
 	snap.DDR = c.readDevfreq(DDRDevfreq, "DDR", "")
 
@@ -271,6 +271,66 @@ func (c *Collector) readDevfreqs(snap *Snapshot) {
 	if c.npuSameCount >= 3 && snap.NPU.PctUsed == 100 {
 		snap.NPU.Stale = true
 	}
+}
+
+// gpuDevfreqBase returns the /sys/class/devfreq path for the Mali GPU,
+// preferring panthor (mainline), then vendor mali, then the generic node.
+// A path is usable when it exposes cur_freq — present on both BSP and
+// mainline panthor — rather than requiring the BSP-only load file.
+func (c *Collector) gpuDevfreqBase() string {
+	if base := pickDevfreqBase(gpuDevfreqPanthor, gpuDevfreqVendorMali, gpuDevfreqGeneric); base != "" {
+		return base
+	}
+	return gpuDevfreqGeneric
+}
+
+// pickDevfreqBase returns the first candidate devfreq path exposing cur_freq,
+// or "" if none do.
+func pickDevfreqBase(candidates ...string) string {
+	for _, p := range candidates {
+		if _, err := os.Stat(filepath.Join(p, "cur_freq")); err == nil {
+			return p
+		}
+	}
+	return ""
+}
+
+// readGPU reads the Mali devfreq node. On BSP kernels it uses the load file
+// ("N@FreqHz"); on mainline panthor there is no load file, so it falls back
+// to the devfreq_monitor tracepoint for busy % and real frequency.
+func (c *Collector) readGPU(base string) Devfreq {
+	d := Devfreq{Name: "Mali-G610", ThermalZone: "gpu-thermal"}
+	if raw, err := c.readFileBuf(filepath.Join(base, "load")); err == nil {
+		d.PctUsed, d.FreqHz = ParseDevfreqLoad(raw)
+	} else if pct, freqHz, ok := c.gpuTrace.sample(filepath.Base(base)); ok {
+		d.PctUsed = pct
+		if freqHz > 0 {
+			d.FreqHz = freqHz
+		}
+	}
+	// cur_freq is pinned at the max on panthor, so only use it when no
+	// frequency was obtained above.
+	if d.FreqHz == 0 {
+		if raw, err := c.readFileBuf(filepath.Join(base, "cur_freq")); err == nil {
+			if freqHz, parseErr := strconv.ParseUint(strings.TrimSpace(raw), 10, 64); parseErr == nil {
+				d.FreqHz = freqHz
+			}
+		}
+	}
+	limits, cached := c.cachedDevfreqLimits[base]
+	if !cached {
+		if raw, err := c.readFileBuf(filepath.Join(base, "min_freq")); err == nil {
+			limits.min, _ = strconv.ParseUint(strings.TrimSpace(raw), 10, 64)
+		}
+		if raw, err := c.readFileBuf(filepath.Join(base, "max_freq")); err == nil {
+			limits.max, _ = strconv.ParseUint(strings.TrimSpace(raw), 10, 64)
+		}
+		if limits.min > 0 || limits.max > 0 {
+			c.cachedDevfreqLimits[base] = limits
+		}
+	}
+	d.MinHz, d.MaxHz = limits.min, limits.max
+	return d
 }
 
 func (c *Collector) readDevfreq(base, name, thermalZone string) Devfreq {
@@ -819,22 +879,6 @@ func readFile(path string) (string, error) {
 	return string(b), nil
 }
 
-func firstUsableDevfreqPath(paths ...string) string {
-	for _, path := range paths {
-		load, err := os.Open(filepath.Join(path, "load"))
-		if err != nil {
-			continue
-		}
-		_ = load.Close()
-		curFreq, err := os.Open(filepath.Join(path, "cur_freq"))
-		if err == nil {
-			_ = curFreq.Close()
-			return path
-		}
-	}
-	return ""
-}
-
 func (c *Collector) readFileBuf(path string) (string, error) {
 	fd, cached := c.persistentFDs[path]
 	if !cached {
@@ -878,6 +922,7 @@ func (c *Collector) Close() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	_ = c.restoreGovernors()
+	c.gpuTrace.disable()
 	for _, fd := range c.persistentFDs {
 		_ = unix.Close(fd)
 	}
