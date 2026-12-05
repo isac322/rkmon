@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Mali GPU busy% on mainline panthor kernels via the `devfreq_monitor` ftrace tracepoint. Rockchip BSP/Radxa kernels expose `/sys/class/devfreq/<gpu>/load`, but mainline (e.g. 6.12 rockchip) has no `load` file, so GPU utilization could not be shown. When the `load` file is absent, the collector now reads busy% and real frequency from the tracepoint (root-only, since enabling it requires write access to tracefs). The collector pins `trace_clock` to `mono`, treats only fresh events as current load, and restores the prior clock and disables the tracepoint on `Close`. GPU devfreq node discovery now keys off `cur_freq` rather than the BSP-only `load` file.
+
 ## [0.4.0] - 2026-09-11
 
 ### Added
